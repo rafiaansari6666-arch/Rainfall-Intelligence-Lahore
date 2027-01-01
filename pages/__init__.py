@@ -1,1 +1,1 @@
-"""Page modules for Rainfall Intelligence – Lahore."""
+"""Pages package for Rainfall Intelligence – Lahore."""

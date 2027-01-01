@@ -1,180 +1,264 @@
-"""Main Streamlit application for Rainfall Intelligence – Lahore."""
+"""
+Rainfall Intelligence – Lahore
+Main Streamlit entry point, theme styling, session initialization, and sidebar navigation.
+Ready for permanent public deployment on Streamlit Community Cloud.
+"""
 
-from __future__ import annotations
-
+from pathlib import Path
 import streamlit as st
 
-import config
-from pages.ai_assistant import render_ai_assistant
-from pages.ai_prediction import render_ai_prediction
-from pages.dashboard import render_dashboard
-from pages.data_management import render_data_management
-from pages.gis_mapping import render_gis_mapping
-from pages.historical_analysis import render_historical_analysis
-from pages.interpolation import render_interpolation
-from pages.rainfall_visualization import render_rainfall_visualization
-from pages.reports import render_reports
-from pages.settings import render_settings
-from pages.trend_analysis import render_trend_analysis
-from utils.data_processing import combine_rainfall_datasets
-from utils.data_reader import read_all_rainfall_files
-from utils.validation import validate_rainfall_data
-
-st.set_page_config(
-    page_title=config.APP_TITLE,
-    page_icon="🌧️",
-    layout="wide",
-    initial_sidebar_state="expanded",
+from utils.gis_loader import (
+    load_permanent_gis_layers,
+    load_permanent_station_coords,
+    load_permanent_tanks,
 )
 
-# Clean blue-and-white scientific dashboard styling
-st.markdown(
-    """
-    <style>
+from pages import (
+    ai_assistant,
+    ai_prediction,
+    dashboard,
+    data_management,
+    data_upload,
+    historical_analysis,
+    interpolation,
+    reports,
+    trend_analysis,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+LOGO_PATH = BASE_DIR / "assets" / "logo.png"
+
+
+def _render_rainfall_analysis() -> None:
+    """Combined Historical & Trend Analysis section with clean tabs."""
+    tab_hist, tab_trend = st.tabs(["Historical Statistics & Charts", "Trend Analysis (Linear, Mann-Kendall & Sen's Slope)"])
+    with tab_hist:
+        historical_analysis.render()
+    with tab_trend:
+        trend_analysis.render()
+
+
+# Exact 8 navigation sections
+NAV_PAGES = {
+    "Home Dashboard": ("🏠", dashboard.render),
+    "Upload Rainfall Data": ("📤", data_upload.render),
+    "Data Preview": ("🗂️", data_management.render),
+    "Rainfall Analysis": ("📊", _render_rainfall_analysis),
+    "Spatial Interpolation": ("🗺️", interpolation.render),
+    "Rainfall Prediction": ("🤖", ai_prediction.render),
+    "AI Insights": ("💡", ai_assistant.render),
+    "Download Reports": ("📄", reports.render),
+}
+
+
+@st.cache_resource(show_spinner=False)
+def get_permanent_gis_bundle() -> dict:
+    """Load and cache permanent repository GIS layers once per server startup."""
+    return {
+        "layers": load_permanent_gis_layers(),
+        "tanks": load_permanent_tanks(),
+        "station_coords": load_permanent_station_coords(),
+    }
+
+
+def init_session_state() -> None:
+    """Initialize application-wide session state keys and attach permanent GIS data."""
+    bundle = get_permanent_gis_bundle()
+    defaults = {
+        "current_page": "Home Dashboard",
+        "rainfall_df": None,
+        "raw_df": None,
+        "uploaded_filename": None,
+        "dataset_meta": {},
+        "validation_report": None,
+        "last_interpolation": None,
+        "last_forecast": None,
+        "generated_pdf_bytes": None,
+        "chat_history": [],
+        "gis_layers": bundle["layers"],
+        "permanent_tanks": bundle["tanks"],
+        "permanent_station_coords": bundle["station_coords"],
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+def inject_custom_css() -> None:
+    """Apply a clean, modern blue-and-white scientific dashboard theme."""
+    st.markdown(
+        """
+        <style>
         .stApp {
             background-color: #F8FAFC;
             color: #0F172A;
         }
-        [data-testid="stSidebar"] {
+        section[data-testid="stSidebar"] {
             background-color: #FFFFFF;
             border-right: 1px solid #E2E8F0;
         }
-        .hero-banner {
-            background: linear-gradient(135deg, #1E3A8A 0%, #2563EB 100%);
-            color: #FFFFFF;
-            padding: 1.4rem 1.8rem;
-            border-radius: 12px;
-            margin-bottom: 1.25rem;
-            box-shadow: 0 4px 12px rgba(30, 58, 138, 0.15);
-        }
-        .hero-banner h2 {
-            margin: 0 0 0.35rem 0;
-            font-size: 1.6rem;
-            font-weight: 700;
-            color: #FFFFFF;
-        }
-        .hero-banner p {
-            margin: 0;
-            font-size: 0.98rem;
-            color: #DBEAFE;
-        }
-        [data-testid="stMetric"] {
-            background-color: #FFFFFF;
+        .kpi-card {
+            background: #FFFFFF;
             border: 1px solid #E2E8F0;
-            border-top: 3px solid #2563EB;
+            border-top: 3px solid #1D4ED8;
             border-radius: 10px;
-            padding: 0.85rem 1rem;
+            padding: 16px 18px;
             box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+            margin-bottom: 10px;
         }
-        .app-brand {
-            padding: 0.25rem 0 0.75rem 0;
-            border-bottom: 1px solid #E2E8F0;
-            margin-bottom: 0.75rem;
+        .kpi-label {
+            font-size: 0.78rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #64748B;
+            margin-bottom: 6px;
         }
-        .app-brand h1 {
-            font-size: 1.15rem;
+        .kpi-value {
+            font-size: 1.55rem;
             font-weight: 700;
-            color: #1E3A8A;
-            margin: 0;
+            color: #0F172A;
+            line-height: 1.2;
         }
-        .app-brand p {
+        .kpi-sub {
             font-size: 0.78rem;
             color: #475569;
-            margin: 0.2rem 0 0 0;
+            margin-top: 4px;
         }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+        .page-header {
+            background: linear-gradient(135deg, #1E3A8A 0%, #1D4ED8 60%, #0284C7 100%);
+            color: #FFFFFF;
+            padding: 20px 26px;
+            border-radius: 12px;
+            margin-bottom: 20px;
+            box-shadow: 0 4px 12px rgba(29, 78, 216, 0.15);
+        }
+        .page-header h1 {
+            color: #FFFFFF !important;
+            font-size: 1.65rem;
+            margin: 0 0 4px 0;
+            font-weight: 700;
+        }
+        .page-header p {
+            color: #E0F2FE;
+            margin: 0;
+            font-size: 0.92rem;
+        }
+        .status-box {
+            background: #F1F5F9;
+            border: 1px solid #CBD5E1;
+            border-radius: 8px;
+            padding: 12px;
+            font-size: 0.82rem;
+            color: #334155;
+        }
+        .status-box.loaded {
+            background: #EFF6FF;
+            border-color: #93C5FD;
+            color: #1E3A8A;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-@st.cache_data(show_spinner="Reading rainfall datasets from local folder...")
-def load_all_data(data_folder: str):
-    """Load, combine, and validate all rainfall files from data_folder."""
-    datasets, file_reports = read_all_rainfall_files(data_folder)
-    wide_df, long_df, stations_df = combine_rainfall_datasets(datasets)
-    quality_report = validate_rainfall_data(wide_df, long_df, stations_df, file_reports)
-    return wide_df, long_df, stations_df, file_reports, quality_report
-
-
-def refresh_data() -> None:
-    """Clear cached datasets and rerun the app to detect updated files."""
-    load_all_data.clear()
-    st.rerun()
-
-
-NAVIGATION_PAGES = [
-    "Dashboard",
-    "Data Management",
-    "Historical Rainfall Analysis",
-    "Rainfall Trend Analysis",
-    "Rainfall Visualization",
-    "GIS Rainfall Mapping",
-    "Spatial Interpolation",
-    "AI Rainfall Prediction",
-    "AI Rainfall Assistant",
-    "Research Reports",
-    "Settings",
-]
-
-
-def main() -> None:
+def render_sidebar() -> str:
+    """Render the sidebar brand header, navigation menu, and active dataset status."""
     with st.sidebar:
-        st.markdown(
-            f"""
-            <div class="app-brand">
-                <h1>{config.APP_TITLE}</h1>
-                <p>{config.APP_SUBTITLE}</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        col_logo, col_title = st.columns([1, 3])
+        with col_logo:
+            if LOGO_PATH.exists():
+                st.image(str(LOGO_PATH), width=52)
+        with col_title:
+            st.markdown(
+                "<div style='font-weight:700; font-size:1.05rem; color:#1E3A8A; line-height:1.2;'>"
+                "Rainfall Intelligence</div>"
+                "<div style='font-size:0.8rem; color:#64748B;'>Lahore Climate Platform</div>",
+                unsafe_allow_html=True,
+            )
+
+        st.divider()
+        st.caption("NAVIGATION")
+
+        page_names = list(NAV_PAGES.keys())
+        current_idx = (
+            page_names.index(st.session_state["current_page"])
+            if st.session_state["current_page"] in page_names
+            else 0
         )
 
         selected_page = st.radio(
-            "Navigation", NAVIGATION_PAGES, label_visibility="collapsed", key="nav_page"
+            label="Navigation",
+            options=page_names,
+            index=current_idx,
+            format_func=lambda name: f"{NAV_PAGES[name][0]}  {name}",
+            label_visibility="collapsed",
         )
+        st.session_state["current_page"] = selected_page
 
-        st.markdown("---")
-        if st.button("Refresh Rainfall Data", width="stretch"):
-            refresh_data()
-
-    wide_df, long_df, stations_df, file_reports, quality_report = load_all_data(config.DATA_FOLDER)
-
-    with st.sidebar:
-        if not wide_df.empty:
-            st.caption(
-                f"Loaded: **{quality_report['files_loaded']}** files | "
-                f"**{wide_df['station'].nunique()}** stations | "
-                f"**{int(wide_df['year'].min())}–{int(wide_df['year'].max())}**"
+        st.divider()
+        st.caption("DATASET STATUS")
+        df = st.session_state.get("rainfall_df")
+        if df is not None and not df.empty:
+            filename = st.session_state.get("uploaded_filename", "Uploaded File")
+            meta = st.session_state.get("dataset_meta", {})
+            n_stations = df["Station_Name"].dropna().nunique()
+            years = df["Year"].dropna()
+            yr_range = f"{int(years.min())}–{int(years.max())}" if not years.empty else "N/A"
+            coords_badge = "Yes" if meta.get("has_coordinates") else "No (Stats only)"
+            st.markdown(
+                f"""
+                <div class="status-box loaded">
+                    <strong>Active Dataset</strong><br/>
+                    <span>📄 {filename}</span><br/>
+                    <span>📊 {len(df):,} observations</span><br/>
+                    <span>📍 {n_stations} station(s) | Coords: {coords_badge}</span><br/>
+                    <span>📅 Years: {yr_range}</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
         else:
-            st.caption("No rainfall records loaded.")
+            st.markdown(
+                """
+                <div class="status-box">
+                    <strong>No Dataset Loaded</strong><br/>
+                    Go to <b>Upload Rainfall Data</b> to load your Excel or CSV file.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
-    if selected_page == "Dashboard":
-        render_dashboard(wide_df, long_df, stations_df, quality_report)
-    elif selected_page == "Data Management":
-        render_data_management(
-            wide_df, long_df, stations_df, file_reports, quality_report, refresh_data
+        gis_info = st.session_state.get("gis_layers", {})
+        n_gis = len(gis_info.get("geojson", {}))
+        n_tanks = len(st.session_state.get("permanent_tanks", []))
+        st.markdown(
+            f"<div style='margin-top:18px; font-size:0.75rem; color:#94A3B8;'>"
+            f"Study Area: Lahore, Pakistan<br/>"
+            f"Permanent GIS: {n_gis} layer(s), {n_tanks} tank(s)<br/>"
+            f"CRS: WGS 84 / UTM Zone 43N (EPSG:32643)"
+            f"</div>",
+            unsafe_allow_html=True,
         )
-    elif selected_page == "Historical Rainfall Analysis":
-        render_historical_analysis(wide_df, long_df)
-    elif selected_page == "Rainfall Trend Analysis":
-        render_trend_analysis(wide_df, long_df)
-    elif selected_page == "Rainfall Visualization":
-        render_rainfall_visualization(wide_df, long_df)
-    elif selected_page == "GIS Rainfall Mapping":
-        render_gis_mapping(wide_df, long_df, stations_df)
-    elif selected_page == "Spatial Interpolation":
-        render_interpolation(wide_df, long_df, stations_df)
-    elif selected_page == "AI Rainfall Prediction":
-        render_ai_prediction(wide_df, long_df)
-    elif selected_page == "AI Rainfall Assistant":
-        render_ai_assistant(wide_df, long_df, stations_df)
-    elif selected_page == "Research Reports":
-        render_reports(wide_df, long_df, stations_df, quality_report)
-    elif selected_page == "Settings":
-        render_settings(stations_df, refresh_data)
-        st.info("To change the data folder path, update `DATA_FOLDER` in `config.py`.")
+
+    return selected_page
+
+
+def main() -> None:
+    """Application main loop."""
+    st.set_page_config(
+        page_title="Rainfall Intelligence – Lahore",
+        page_icon="🌧️",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    init_session_state()
+    inject_custom_css()
+    selected_page = render_sidebar()
+
+    _, render_fn = NAV_PAGES[selected_page]
+    render_fn()
 
 
 if __name__ == "__main__":

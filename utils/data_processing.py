@@ -1,694 +1,626 @@
 """
-Data loading, format detection, column mapping, standardization, and export
-utilities for Rainfall Intelligence – Lahore.
+Data loading, format detection, column mapping, and standardization utilities
+for Rainfall Intelligence – Lahore.
 
-Supported upload formats (ONLY ONE file is required):
-  - Format A (Long / Daily / Monthly):
-        Station_Name | Longitude | Latitude | Date | Rainfall_mm
-  - Format B (Annual):
-        Station_Name | Longitude | Latitude | Year | Rainfall_mm
-  - Format C (Wide / Multi-year matrix):
-        Station_Name | Longitude | Latitude | 2015 | 2016 | ... | 2025
+Supports three single-file rainfall formats:
+- Format A (Long): Station_Name | Longitude | Latitude | Date | Rainfall_mm
+- Format B (Annual): Station_Name | Longitude | Latitude | Year | Rainfall_mm
+- Format C (Wide): Station_Name | Longitude | Latitude | 2015 | 2016 | ... | 2025
 
-Coordinates (Longitude / Latitude) are optional. If missing, statistical
-analysis remains available while spatial analysis is cleanly disabled.
-
-All functions in this module are non-destructive: original uploaded rows
-and raw problematic values are preserved for user inspection.
+Coordinates (Longitude, Latitude) are optional: if absent, statistical
+analysis remains fully available while spatial mapping/interpolation is disabled.
 """
 
 from __future__ import annotations
 
 import io
 import re
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-# Reference directory where uploaded files are saved for the current workspace
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-UPLOADS_DIR = PROJECT_ROOT / "data" / "uploads"
+# Canonical format identifiers
+FORMAT_LONG = "Format A: Long (Date)"
+FORMAT_ANNUAL = "Format B: Annual (Year)"
+FORMAT_WIDE = "Format C: Wide (Year Columns)"
+FORMAT_WIDE_MONTHS = "Format D: Wide (Monthly Columns)"
 
-# Canonical column names used internally across all pages
-CANONICAL_COLUMNS = [
-    "station_name",
-    "longitude",
-    "latitude",
-    "date",
-    "year",
-    "month",
-    "rainfall_mm",
-]
-
-MONTH_LABELS = {
-    1: "Jan",
-    2: "Feb",
-    3: "Mar",
-    4: "Apr",
-    5: "May",
-    6: "Jun",
-    7: "Jul",
-    8: "Aug",
-    9: "Sep",
-    10: "Oct",
-    11: "Nov",
-    12: "Dec",
+MONTH_ALIASES: Dict[str, int] = {
+    "jan": 1, "january": 1, "m1": 1, "01": 1, "1": 1,
+    "feb": 2, "february": 2, "febuary": 2, "m2": 2, "02": 2, "2": 2,
+    "mar": 3, "march": 3, "m3": 3, "03": 3, "3": 3,
+    "apr": 4, "april": 4, "m4": 4, "04": 4, "4": 4,
+    "may": 5, "m5": 5, "05": 5, "5": 5,
+    "jun": 6, "june": 6, "m6": 6, "06": 6, "6": 6,
+    "jul": 7, "july": 7, "m7": 7, "07": 7, "7": 7,
+    "aug": 8, "august": 8, "m8": 8, "08": 8, "8": 8,
+    "sep": 9, "sept": 9, "september": 9, "m9": 9, "09": 9, "9": 9,
+    "oct": 10, "october": 10, "m10": 10, "10": 10,
+    "nov": 11, "november": 11, "m11": 11, "11": 11,
+    "dec": 12, "december": 12, "m12": 12, "12": 12,
 }
 
-FORMAT_LABELS = {
-    "long": "Format A — Long (Dated: Daily/Monthly)",
-    "annual": "Format B — Annual (Year Column)",
-    "wide": "Format C — Wide (Year Columns)",
+# Common column name aliases (lowercased, stripped)
+COLUMN_ALIASES: Dict[str, List[str]] = {
+    "station": [
+        "station_name",
+        "station",
+        "st_name",
+        "station_id",
+        "site",
+        "site_name",
+        "gauge",
+        "observatory",
+        "location",
+        "name",
+    ],
+    "longitude": [
+        "longitude",
+        "lon",
+        "long",
+        "lng",
+        "x",
+        "x_coord",
+        "easting",
+    ],
+    "latitude": [
+        "latitude",
+        "lattitude",
+        "lat",
+        "y",
+        "y_coord",
+        "northing",
+    ],
+    "date": [
+        "date",
+        "obs_date",
+        "observation_date",
+        "timestamp",
+        "datetime",
+        "month_year",
+        "time",
+    ],
+    "year": [
+        "year",
+        "yr",
+        "years",
+        "obs_year",
+    ],
+    "rainfall": [
+        "rainfall_mm",
+        "rainfall",
+        "rain_mm",
+        "rain",
+        "precipitation_mm",
+        "precipitation",
+        "precip_mm",
+        "precip",
+        "prcp",
+        "total_rainfall",
+        "annual_rainfall",
+        "mm",
+    ],
 }
 
 
-def sanitize_filename(filename: str) -> str:
-    """Return a filesystem-safe version of an uploaded filename."""
-    name = Path(filename).name
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "uploaded_rainfall.csv"
+def _normalize_col_name(name: Any) -> str:
+    """Normalize a column header for case-insensitive alias matching."""
+    text = str(name).strip().lower()
+    text = re.sub(r"[\s\-]+", "_", text)
+    text = re.sub(r"[^\w]", "", text)
+    return text
 
 
-def save_uploaded_file(file_bytes: bytes, filename: str) -> Path:
-    """Persist uploaded file bytes inside data/uploads/ and return the saved path."""
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    safe_name = sanitize_filename(filename)
-    destination = UPLOADS_DIR / safe_name
-    destination.write_bytes(file_bytes)
-    return destination
+def _is_year_column(col_name: Any) -> Optional[int]:
+    """Return the 4-digit year if the column header represents a year (1900–2100)."""
+    text = str(col_name).strip()
+    # Handle float-formatted Excel year headers like "2015.0"
+    if re.fullmatch(r"\d{4}\.0", text):
+        text = text[:-2]
+    if re.fullmatch(r"(19|20)\d{2}", text):
+        year_val = int(text)
+        if 1900 <= year_val <= 2100:
+            return year_val
+    return None
 
 
-def get_file_extension(filename: str) -> str:
-    """Return lowercase file extension including the dot (e.g., '.xlsx')."""
-    return Path(filename).suffix.lower()
-
-
-def list_excel_sheets(file_bytes: bytes, filename: str) -> List[str]:
+def _parse_month_column(col_name: Any) -> Optional[Tuple[int, Optional[int]]]:
     """
-    Return the list of sheet names inside an Excel (.xlsx or .xls) file.
-    Raises a clear ValueError if the file cannot be read or xlrd is missing.
+    Parse a wide-format monthly column header.
+    Supports:
+    - Plain month names/numbers: 'Jan', 'January', 'M1', '01' -> (month, None)
+    - Year-Month headers: '2020-01', '2020_01', 'Jan-2020', 'Jan 2020' -> (month, year)
+    Returns None if not recognized as a monthly column.
     """
-    ext = get_file_extension(filename)
-    buffer = io.BytesIO(file_bytes)
+    text = str(col_name).strip().lower()
+    if text in MONTH_ALIASES:
+        return MONTH_ALIASES[text], None
 
-    if ext == ".xlsx":
-        try:
-            excel_file = pd.ExcelFile(buffer, engine="openpyxl")
-            return list(excel_file.sheet_names)
-        except Exception as exc:
+    # Pattern: YYYY-MM or YYYY_MM or YYYY/MM
+    m_ym = re.fullmatch(r"((?:19|20)\d{2})[-_/](0?[1-9]|1[0-2])", text)
+    if m_ym:
+        return int(m_ym.group(2)), int(m_ym.group(1))
+
+    # Pattern: Mon-YYYY or Mon YYYY or Mon_YYYY
+    m_my = re.fullmatch(r"([a-z]+)[-_\s]+((?:19|20)\d{2})", text)
+    if m_my and m_my.group(1) in MONTH_ALIASES:
+        return MONTH_ALIASES[m_my.group(1)], int(m_my.group(2))
+
+    # Pattern: YYYY-Mon or YYYY Mon
+    m_ym_text = re.fullmatch(r"((?:19|20)\d{2})[-_\s]+([a-z]+)", text)
+    if m_ym_text and m_ym_text.group(2) in MONTH_ALIASES:
+        return MONTH_ALIASES[m_ym_text.group(2)], int(m_ym_text.group(1))
+
+    return None
+
+
+def load_boundary_file(file_bytes: bytes, filename: str):
+    """
+    Load a user-provided study-area boundary file (GeoJSON, Shapefile ZIP, or GeoPackage)
+    into a GeoDataFrame in EPSG:4326.
+    """
+    import tempfile
+    from pathlib import Path
+    import geopandas as gpd
+
+    ext = filename.lower().rsplit(".", 1)[-1]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir) / filename
+        tmp_path.write_bytes(file_bytes)
+
+        if ext in ("geojson", "json", "gpkg"):
+            gdf = gpd.read_file(tmp_path)
+        elif ext == "zip":
+            gdf = gpd.read_file(f"zip://{tmp_path}")
+        else:
             raise ValueError(
-                f"Could not read Excel (.xlsx) workbook sheets: {exc}. "
-                "Please verify the file is not corrupted or password-protected."
-            ) from exc
+                f"Unsupported boundary format '.{ext}'. Upload GeoJSON (.geojson/.json), "
+                "Shapefile (.zip), or GeoPackage (.gpkg)."
+            )
 
-    if ext == ".xls":
-        try:
-            import xlrd  # noqa: F401
-        except ImportError as exc:
-            raise ValueError(
-                "Reading legacy .xls files requires the 'xlrd' package. "
-                "Please install it with `pip install xlrd>=2.0.1` or convert the file to .xlsx/.csv."
-            ) from exc
-        try:
-            excel_file = pd.ExcelFile(buffer, engine="xlrd")
-            return list(excel_file.sheet_names)
-        except Exception as exc:
-            raise ValueError(
-                f"Could not read legacy Excel (.xls) file: {exc}. "
-                "If this file is an HTML/XML table saved with a .xls extension, "
-                "please re-save it as .xlsx or .csv in Microsoft Excel."
-            ) from exc
-
-    return []
+    if gdf.empty:
+        raise ValueError("The uploaded boundary file contains no geometries.")
+    if gdf.crs is None:
+        gdf = gdf.set_crs("EPSG:4326")
+    else:
+        gdf = gdf.to_crs("EPSG:4326")
+    return gdf
 
 
-def read_uploaded_table(
+def get_excel_sheet_names(file_bytes: bytes, filename: str) -> List[str]:
+    """Return sheet names for an uploaded Excel (.xlsx / .xls) file."""
+    ext = filename.lower().rsplit(".", 1)[-1]
+    engine = "xlrd" if ext == "xls" else "openpyxl"
+    excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine=engine)
+    return list(excel_file.sheet_names)
+
+
+def read_uploaded_file(
     file_bytes: bytes,
     filename: str,
     sheet_name: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    Read uploaded CSV, XLSX, or XLS bytes into a raw pandas DataFrame.
-
-    - Tries UTF-8 (with BOM), then latin-1/cp1252 for CSV files.
-    - Strips accidental leading/trailing whitespace from column headers.
-    - Drops completely empty trailing rows/columns only? No — we preserve rows
-      strictly as uploaded so validation can report missing values honestly.
+    Read an uploaded CSV or Excel file into a raw Pandas DataFrame.
+    Does not alter data values; only strips leading/trailing whitespace from headers.
     """
-    if not file_bytes:
-        raise ValueError("The uploaded file is empty (0 bytes).")
+    ext = filename.lower().rsplit(".", 1)[-1]
 
-    ext = get_file_extension(filename)
-    buffer = io.BytesIO(file_bytes)
-
-    if ext == ".csv":
+    if ext == "csv":
         last_error: Optional[Exception] = None
-        for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
             try:
-                buffer.seek(0)
-                df = pd.read_csv(buffer, encoding=encoding)
-                break
-            except Exception as exc:
+                df = pd.read_csv(io.BytesIO(file_bytes), encoding=encoding)
+                df.columns = [str(c).strip() for c in df.columns]
+                return df
+            except UnicodeDecodeError as exc:
                 last_error = exc
-        else:
-            raise ValueError(
-                f"Could not parse CSV file '{filename}': {last_error}. "
-                "Ensure it is a valid comma-separated text file."
-            ) from last_error
-
-    elif ext == ".xlsx":
-        try:
-            df = pd.read_excel(buffer, sheet_name=sheet_name or 0, engine="openpyxl")
-        except Exception as exc:
-            raise ValueError(f"Could not read .xlsx file '{filename}': {exc}") from exc
-
-    elif ext == ".xls":
-        try:
-            import xlrd  # noqa: F401
-        except ImportError as exc:
-            raise ValueError(
-                "Reading .xls files requires 'xlrd>=2.0.1'. "
-                "Install it or save the file as .xlsx or .csv."
-            ) from exc
-        try:
-            df = pd.read_excel(buffer, sheet_name=sheet_name or 0, engine="xlrd")
-        except Exception as exc:
-            raise ValueError(f"Could not read .xls file '{filename}': {exc}") from exc
-
-    else:
         raise ValueError(
-            f"Unsupported file type '{ext}'. Please upload a .csv, .xlsx, or .xls file."
+            f"Unable to decode CSV file '{filename}'. Last error: {last_error}"
         )
 
-    if df.empty or len(df.columns) == 0:
-        raise ValueError(
-            f"The selected table in '{filename}' contains no data rows or columns."
+    if ext in ("xlsx", "xls"):
+        engine = "xlrd" if ext == "xls" else "openpyxl"
+        target_sheet = sheet_name if sheet_name is not None else 0
+        df = pd.read_excel(
+            io.BytesIO(file_bytes),
+            sheet_name=target_sheet,
+            engine=engine,
         )
+        df.columns = [str(c).strip() for c in df.columns]
+        return df
 
-    # Convert column names cleanly to strings and trim outer whitespace
-    cleaned_headers: List[str] = []
-    seen_counts: Dict[str, int] = {}
-    for col in df.columns:
-        label = str(col).strip()
-        if label.endswith(".0") and label[:-2].isdigit():
-            label = label[:-2]
-        if label in seen_counts:
-            seen_counts[label] += 1
-            label = f"{label}_{seen_counts[label]}"
-        else:
-            seen_counts[label] = 0
-        cleaned_headers.append(label)
-
-    df.columns = cleaned_headers
-    return df
-
-
-def _normalize_col(name: str) -> str:
-    """Normalize a column header for flexible keyword matching."""
-    return re.sub(r"[^a-z0-9]+", " ", str(name).lower()).strip()
-
-
-def extract_year_from_header(col_name: Any) -> Optional[int]:
-    """
-    If a column header represents a 4-digit calendar year (1900–2100),
-    return that integer year; otherwise return None.
-
-    Examples that match: '2015', '2025.0', 'Year_2018', 'Rain 2020 (mm)'.
-    """
-    text = str(col_name).strip()
-    if re.fullmatch(r"(19|20|21)\d{2}(\.0+)?", text):
-        return int(float(text))
-    match = re.fullmatch(
-        r"(?:rain|rainfall|precip|precipitation|yr|year|y)?[\s_\-]*((?:19|20|21)\d{2})(?:[\s_\-]*\(?mm\)?)?",
-        text.lower(),
+    raise ValueError(
+        f"Unsupported file extension '.{ext}'. Please upload .xlsx, .xls, or .csv."
     )
-    if match:
-        year = int(match.group(1))
-        if 1900 <= year <= 2100:
-            return year
+
+
+def _match_column(columns: List[str], aliases: List[str]) -> Optional[str]:
+    """Find the first column matching any alias (exact normalized match first, then substring)."""
+    norm_map = {_normalize_col_name(col): col for col in columns}
+    for alias in aliases:
+        if alias in norm_map:
+            return norm_map[alias]
+    for alias in aliases:
+        for norm_col, orig_col in norm_map.items():
+            if len(alias) >= 4 and alias in norm_col:
+                return orig_col
     return None
-
-
-def detect_year_columns(df: pd.DataFrame) -> List[str]:
-    """Return all columns that appear to represent calendar years (for Format C)."""
-    year_cols: List[Tuple[int, str]] = []
-    for col in df.columns:
-        yr = extract_year_from_header(col)
-        if yr is not None:
-            year_cols.append((yr, col))
-    year_cols.sort(key=lambda item: item[0])
-    return [col for _, col in year_cols]
-
-
-def _pick_best_column(
-    columns: List[str],
-    exact_candidates: List[str],
-    partial_candidates: List[str],
-    exclude: Optional[set] = None,
-) -> Optional[str]:
-    """Score column headers against exact and partial keyword lists."""
-    excluded = exclude or set()
-    best_col: Optional[str] = None
-    best_score = 0
-
-    for col in columns:
-        if col in excluded:
-            continue
-        norm = _normalize_col(col)
-        tokens = set(norm.split())
-        score = 0
-
-        if norm in exact_candidates:
-            score = 100
-        else:
-            for cand in exact_candidates:
-                if cand in tokens:
-                    score = max(score, 80)
-            for cand in partial_candidates:
-                if cand in norm:
-                    score = max(score, 50)
-
-        if score > best_score:
-            best_score = score
-            best_col = col
-
-    return best_col
 
 
 def detect_format_and_columns(df: pd.DataFrame) -> Dict[str, Any]:
     """
-    Automatically detect the rainfall table format (long, annual, or wide)
-    and suggest the most likely column mapping.
+    Automatically detect the dataset format (Long, Annual, or Wide) and
+    map raw columns to canonical roles.
 
-    Returns a dictionary containing:
-      - format: 'long' | 'annual' | 'wide'
-      - confidence: 'high' | 'medium' | 'low'
-      - mapping: dict of role -> column name (or None)
-      - year_columns: list of column names detected for Format C
-      - notes: human-readable list of detection reasons
+    Returns a dictionary with:
+    - format_type: detected format constant
+    - confidence: "high", "medium", or "low"
+    - mapping: dict with keys station, longitude, latitude, date, year, rainfall, year_columns
+    - notes: list of human-readable detection notes
     """
-    cols = list(df.columns)
-    year_cols = detect_year_columns(df)
+    columns = [str(c) for c in df.columns]
     notes: List[str] = []
 
-    station_col = _pick_best_column(
-        cols,
-        exact_candidates=["station name", "station", "site", "gauge", "observatory", "location", "name", "town", "station id"],
-        partial_candidates=["station", "gauge", "observ", "site", "locat", "town"],
-    )
-    lon_col = _pick_best_column(
-        cols,
-        exact_candidates=["longitude", "lon", "lng", "long", "x", "easting", "dd lon", "long dd"],
-        partial_candidates=["longitud", "lon", "lng", "easting", "x coord"],
-        exclude={station_col} if station_col else set(),
-    )
-    lat_col = _pick_best_column(
-        cols,
-        exact_candidates=["latitude", "lat", "y", "northing", "dd lat", "lat dd"],
-        partial_candidates=["latitud", "lat", "northing", "y coord"],
-        exclude={c for c in (station_col, lon_col) if c},
-    )
+    station_col = _match_column(columns, COLUMN_ALIASES["station"])
+    lon_col = _match_column(columns, COLUMN_ALIASES["longitude"])
+    lat_col = _match_column(columns, COLUMN_ALIASES["latitude"])
+    date_col = _match_column(columns, COLUMN_ALIASES["date"])
+    year_col = _match_column(columns, COLUMN_ALIASES["year"])
+    rain_col = _match_column(columns, COLUMN_ALIASES["rainfall"])
 
-    used_geo = {c for c in (station_col, lon_col, lat_col) if c}
+    # Detect wide-format year columns (e.g., 2015, 2016, ..., 2025)
+    year_columns: List[str] = [
+        col for col in columns if _is_year_column(col) is not None
+    ]
+    # Detect wide-format monthly columns (e.g., Jan..Dec or 2020-01..2020-12)
+    month_columns: List[str] = [
+        col for col in columns if _parse_month_column(col) is not None
+    ]
 
-    date_col = _pick_best_column(
-        cols,
-        exact_candidates=["date", "datetime", "timestamp", "obs date", "observation date", "reading date", "day"],
-        partial_candidates=["date", "time", "stamp"],
-        exclude=used_geo,
-    )
-    year_col = _pick_best_column(
-        cols,
-        exact_candidates=["year", "yr", "calendar year", "obs year"],
-        partial_candidates=["year", "yr"],
-        exclude=used_geo | ({date_col} if date_col else set()),
-    )
-    month_col = _pick_best_column(
-        cols,
-        exact_candidates=["month", "mon", "month name", "month num", "mo"],
-        partial_candidates=["month"],
-        exclude=used_geo | {c for c in (date_col, year_col) if c},
-    )
-    rainfall_col = _pick_best_column(
-        cols,
-        exact_candidates=[
-            "rainfall mm", "rainfall", "rain mm", "rain", "precipitation mm",
-            "precipitation", "precip mm", "precip", "total rainfall", "annual rainfall",
-            "monthly rainfall", "value", "mm",
-        ],
-        partial_candidates=["rainfall", "rain", "precip", "rf ", " prcp"],
-        exclude=used_geo | {c for c in (date_col, year_col, month_col) if c},
-    )
-
-    # Heuristic 1: Format C (Wide) — 2 or more 4-digit year columns
-    if len(year_cols) >= 2:
-        detected_format = "wide"
+    # Decide format
+    if len(month_columns) >= 3 and date_col is None:
+        format_type = FORMAT_WIDE_MONTHS
+        confidence = "high" if (station_col or year_col) else "medium"
+        notes.append(
+            f"Detected {len(month_columns)} monthly columns ({month_columns[0]}–{month_columns[-1]})."
+        )
+    elif len(year_columns) >= 2 and date_col is None:
+        format_type = FORMAT_WIDE
         confidence = "high" if station_col else "medium"
-        notes.append(f"Detected {len(year_cols)} year columns ({year_cols[0]} … {year_cols[-1]}).")
-        if not station_col:
-            notes.append("No explicit station column matched; please select one manually.")
-
-    # Heuristic 2: Format A (Long) — explicit Date column (or Year + Month columns)
-    elif date_col is not None or (year_col is not None and month_col is not None):
-        detected_format = "long"
-        if date_col and rainfall_col:
-            confidence = "high"
-            notes.append(f"Detected date column '{date_col}' and rainfall column '{rainfall_col}'.")
-        elif year_col and month_col and rainfall_col:
-            confidence = "high"
-            notes.append(f"Detected year ('{year_col}'), month ('{month_col}'), and rainfall ('{rainfall_col}').")
-        else:
-            confidence = "medium"
-            notes.append("Detected a dated layout, but some columns may need manual selection.")
-
-    # Heuristic 3: Format B (Annual) — Year column without Date/Month
-    elif year_col is not None:
-        detected_format = "annual"
-        confidence = "high" if rainfall_col else "medium"
-        notes.append(f"Detected annual year column '{year_col}'.")
-        if not rainfall_col:
-            notes.append("Please choose which column contains rainfall values (mm).")
-
-    # Fallback: Check if a column contains date-like strings
+        notes.append(
+            f"Detected {len(year_columns)} year columns ({year_columns[0]}–{year_columns[-1]})."
+        )
+    elif date_col is not None:
+        format_type = FORMAT_LONG
+        confidence = "high" if (station_col and rain_col) else "medium"
+        notes.append(f"Detected date column '{date_col}' for Long format.")
+    elif year_col is not None and rain_col is not None:
+        format_type = FORMAT_ANNUAL
+        confidence = "high" if station_col else "medium"
+        notes.append(f"Detected year column '{year_col}' and rainfall column '{rain_col}'.")
     else:
-        inferred_date = _infer_date_column_from_values(df, exclude=used_geo)
-        if inferred_date:
-            date_col = inferred_date
-            detected_format = "long"
-            confidence = "low"
-            notes.append(f"Inferred '{inferred_date}' may contain dates based on cell values. Please confirm.")
-        else:
-            detected_format = "long"
-            confidence = "low"
-            notes.append("Could not confidently detect the file format. Please select the format and columns below.")
+        # Fallback heuristics
+        format_type = FORMAT_LONG
+        confidence = "low"
+        notes.append(
+            "Could not confidently auto-detect all required columns. "
+            "Please verify or select the column mapping below."
+        )
 
     if lon_col and lat_col:
-        notes.append(f"Detected spatial coordinates: '{lon_col}' (Longitude) and '{lat_col}' (Latitude).")
+        notes.append(f"Detected coordinates: Longitude='{lon_col}', Latitude='{lat_col}'.")
     else:
-        notes.append("No complete Longitude/Latitude pair detected — spatial mapping will be disabled unless mapped.")
+        notes.append(
+            "No coordinate columns (Longitude/Latitude) detected. "
+            "Statistical analysis will work; spatial mapping & interpolation will be disabled."
+        )
 
     return {
-        "format": detected_format,
+        "format_type": format_type,
         "confidence": confidence,
         "mapping": {
-            "station_name": station_col,
+            "station": station_col,
             "longitude": lon_col,
             "latitude": lat_col,
             "date": date_col,
             "year": year_col,
-            "month": month_col,
-            "rainfall_mm": rainfall_col,
+            "rainfall": rain_col,
+            "year_columns": year_columns,
+            "month_columns": month_columns,
         },
-        "year_columns": year_cols,
         "notes": notes,
     }
 
 
-def _infer_date_column_from_values(df: pd.DataFrame, exclude: set) -> Optional[str]:
-    """Scan non-numeric text/datetime columns for parseable date values."""
-    sample = df.head(30)
-    for col in df.columns:
-        if col in exclude:
-            continue
-        series = sample[col]
-        if pd.api.types.is_datetime64_any_dtype(series):
-            return col
-        if pd.api.types.is_object_dtype(series):
-            non_null = series.dropna().astype(str).str.strip()
-            if len(non_null) < 3:
-                continue
-            parsed = pd.to_datetime(non_null, errors="coerce", format="mixed")
-            if parsed.notna().mean() >= 0.8:
-                return col
-    return None
-
-
-def _parse_month_series(series: pd.Series) -> pd.Series:
-    """Parse month values given as numbers (1-12) or names ('Jan', 'January')."""
-    numeric = pd.to_numeric(series, errors="coerce")
-    if numeric.notna().sum() >= series.notna().sum() * 0.5:
-        valid = numeric.where((numeric >= 1) & (numeric <= 12) & (numeric % 1 == 0))
-        return valid.astype("Int64")
-
-    month_map = {
-        "jan": 1, "january": 1,
-        "feb": 2, "february": 2,
-        "mar": 3, "march": 3,
-        "apr": 4, "april": 4,
-        "may": 5,
-        "jun": 6, "june": 6,
-        "jul": 7, "july": 7,
-        "aug": 8, "august": 8,
-        "sep": 9, "sept": 9, "september": 9,
-        "oct": 10, "october": 10,
-        "nov": 11, "november": 11,
-        "dec": 12, "december": 12,
-    }
-    mapped = series.astype(str).str.strip().str.lower().map(month_map)
-    return pd.to_numeric(mapped, errors="coerce").astype("Int64")
-
-
-def _clean_text_series(series: pd.Series) -> pd.Series:
-    """Convert a column to trimmed strings while preserving true missing values."""
-    result = series.astype("string").str.strip()
-    return result.replace({"": pd.NA, "nan": pd.NA, "NaN": pd.NA, "None": pd.NA, "none": pd.NA})
-
-
-def standardize_dataframe(
+def standardize_rainfall_dataframe(
     raw_df: pd.DataFrame,
-    data_format: str,
-    mapping: Dict[str, Optional[str]],
-    year_columns: Optional[List[str]] = None,
-) -> pd.DataFrame:
+    format_type: str,
+    mapping: Dict[str, Any],
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
-    Convert a raw uploaded DataFrame into the canonical schema WITHOUT deleting
-    any rows or silently fixing bad values.
+    Convert raw uploaded DataFrame into the canonical schema without silently
+    dropping or altering invalid records.
 
     Canonical columns:
-      station_name, longitude, latitude, date, year, month, rainfall_mm,
-      _source_row, _raw_date_value, _raw_rainfall_value
+    - Station_Name (str)
+    - Longitude (float, NaN if unavailable)
+    - Latitude (float, NaN if unavailable)
+    - Date (datetime64[ns], NaT if Annual/Wide or unparseable)
+    - Year (Int64)
+    - Month (Int64, <NA> if Annual/Wide)
+    - Rainfall_mm (float)
+
+    Also tracks raw parse-failure diagnostics in `parse_info` so the validation
+    module can surface them transparently to the user.
     """
     df = raw_df.copy()
-    row_numbers = pd.Series(np.arange(1, len(df) + 1), index=df.index, dtype="int64")
-
-    station_col = mapping.get("station_name")
+    station_col = mapping.get("station")
     lon_col = mapping.get("longitude")
     lat_col = mapping.get("latitude")
 
-    if data_format == "wide":
-        selected_year_cols = year_columns or []
-        if not selected_year_cols:
-            raise ValueError("Please select at least one year column for Wide format (Format C).")
+    has_coordinates = bool(lon_col and lat_col and lon_col in df.columns and lat_col in df.columns)
 
-        id_df = pd.DataFrame({"_source_row": row_numbers})
-        if station_col and station_col in df.columns:
-            id_df["station_name"] = _clean_text_series(df[station_col])
-        else:
-            id_df["station_name"] = pd.Series(["Station " + str(i) for i in row_numbers], dtype="string")
-
-        id_df["longitude"] = pd.to_numeric(df[lon_col], errors="coerce") if lon_col and lon_col in df.columns else np.nan
-        id_df["latitude"] = pd.to_numeric(df[lat_col], errors="coerce") if lat_col and lat_col in df.columns else np.nan
-        id_df["_raw_longitude"] = df[lon_col].astype("string") if lon_col and lon_col in df.columns else pd.Series([pd.NA] * len(df), dtype="string")
-        id_df["_raw_latitude"] = df[lat_col].astype("string") if lat_col and lat_col in df.columns else pd.Series([pd.NA] * len(df), dtype="string")
-
-        # Attach selected year values and melt to canonical long form
-        melt_input = pd.concat([id_df.reset_index(drop=True), df[selected_year_cols].reset_index(drop=True)], axis=1)
-        melted = melt_input.melt(
-            id_vars=["_source_row", "station_name", "longitude", "latitude", "_raw_longitude", "_raw_latitude"],
-            value_vars=selected_year_cols,
-            var_name="_year_header",
-            value_name="_raw_rainfall_raw",
-        )
-
-        years = melted["_year_header"].apply(extract_year_from_header)
-        melted["year"] = pd.to_numeric(years, errors="coerce").astype("Int64")
-        melted["month"] = pd.Series([pd.NA] * len(melted), dtype="Int64")
-        melted["date"] = pd.Series([pd.NaT] * len(melted), dtype="datetime64[ns]")
-        melted["_raw_date_value"] = melted["_year_header"].astype("string")
-        melted["_raw_rainfall_value"] = melted["_raw_rainfall_raw"].astype("string")
-        melted["rainfall_mm"] = pd.to_numeric(melted["_raw_rainfall_raw"], errors="coerce")
-
-        out = melted[
-            [
-                "station_name", "longitude", "latitude", "date", "year", "month",
-                "rainfall_mm", "_source_row", "_raw_date_value", "_raw_rainfall_value",
-                "_raw_longitude", "_raw_latitude",
-            ]
-        ].copy()
-        out = out.sort_values(["station_name", "year", "_source_row"], na_position="last").reset_index(drop=True)
-        return out
-
-    # Format A (long) or Format B (annual)
-    out = pd.DataFrame(index=df.index)
-    out["_source_row"] = row_numbers
-
+    # Helper to safely extract station names
     if station_col and station_col in df.columns:
-        out["station_name"] = _clean_text_series(df[station_col])
+        station_series = df[station_col].astype("string").str.strip()
     else:
-        out["station_name"] = pd.Series(["All Stations / Unnamed"] * len(df), index=df.index, dtype="string")
+        station_series = pd.Series(["Lahore Station"] * len(df), index=df.index, dtype="string")
 
-    if lon_col and lon_col in df.columns:
-        out["_raw_longitude"] = df[lon_col].astype("string")
-        out["longitude"] = pd.to_numeric(df[lon_col], errors="coerce")
+    # Helper to extract coordinates without dropping bad values
+    if has_coordinates:
+        raw_lon = df[lon_col]
+        raw_lat = df[lat_col]
+        lon_series = pd.to_numeric(raw_lon, errors="coerce")
+        lat_series = pd.to_numeric(raw_lat, errors="coerce")
     else:
-        out["_raw_longitude"] = pd.Series([pd.NA] * len(df), index=df.index, dtype="string")
-        out["longitude"] = np.nan
+        raw_lon = pd.Series([np.nan] * len(df), index=df.index)
+        raw_lat = pd.Series([np.nan] * len(df), index=df.index)
+        lon_series = pd.Series([np.nan] * len(df), index=df.index, dtype=float)
+        lat_series = pd.Series([np.nan] * len(df), index=df.index, dtype=float)
 
-    if lat_col and lat_col in df.columns:
-        out["_raw_latitude"] = df[lat_col].astype("string")
-        out["latitude"] = pd.to_numeric(df[lat_col], errors="coerce")
-    else:
-        out["_raw_latitude"] = pd.Series([pd.NA] * len(df), index=df.index, dtype="string")
-        out["latitude"] = np.nan
-
-    rainfall_col = mapping.get("rainfall_mm")
-    if not rainfall_col or rainfall_col not in df.columns:
-        raise ValueError("Please select a Rainfall (mm) column before continuing.")
-    out["_raw_rainfall_value"] = df[rainfall_col].astype("string")
-    out["rainfall_mm"] = pd.to_numeric(df[rainfall_col], errors="coerce")
-
-    if data_format == "annual":
-        year_col = mapping.get("year")
-        if not year_col or year_col not in df.columns:
-            raise ValueError("Please select a Year column for Annual format (Format B).")
-        out["_raw_date_value"] = df[year_col].astype("string")
-        numeric_year = pd.to_numeric(df[year_col], errors="coerce")
-        valid_year = numeric_year.where((numeric_year >= 1900) & (numeric_year <= 2100) & (numeric_year % 1 == 0))
-        out["year"] = valid_year.astype("Int64")
-        out["month"] = pd.Series([pd.NA] * len(df), index=df.index, dtype="Int64")
-        out["date"] = pd.Series([pd.NaT] * len(df), index=df.index, dtype="datetime64[ns]")
-
-    else:  # Format A (long)
-        date_col = mapping.get("date")
-        year_col = mapping.get("year")
-        month_col = mapping.get("month")
-
-        if date_col and date_col in df.columns:
-            out["_raw_date_value"] = df[date_col].astype("string")
-            parsed_dates = pd.to_datetime(df[date_col], errors="coerce", format="mixed")
-            out["date"] = parsed_dates
-            out["year"] = parsed_dates.dt.year.astype("Int64")
-            out["month"] = parsed_dates.dt.month.astype("Int64")
-        elif year_col and year_col in df.columns and month_col and month_col in df.columns:
-            out["_raw_date_value"] = (
-                df[year_col].astype("string").fillna("?") + "-" + df[month_col].astype("string").fillna("?")
-            )
-            numeric_year = pd.to_numeric(df[year_col], errors="coerce")
-            valid_year = numeric_year.where((numeric_year >= 1900) & (numeric_year <= 2100) & (numeric_year % 1 == 0))
-            out["year"] = valid_year.astype("Int64")
-            out["month"] = _parse_month_series(df[month_col])
-            # Construct a first-of-month date only where both year and month are valid
-            constructed = pd.to_datetime(
-                {"year": out["year"], "month": out["month"], "day": 1},
-                errors="coerce",
-            )
-            out["date"] = constructed
-        else:
-            raise ValueError(
-                "For Long format (Format A), please select either a Date column "
-                "or both Year and Month columns."
-            )
-
-    return out[
-        [
-            "station_name", "longitude", "latitude", "date", "year", "month",
-            "rainfall_mm", "_source_row", "_raw_date_value", "_raw_rainfall_value",
-            "_raw_longitude", "_raw_latitude",
-        ]
-    ].reset_index(drop=True)
-
-
-def infer_temporal_resolution(df: pd.DataFrame) -> str:
-    """Describe whether the standardized dataset is Annual, Monthly, Daily, or Unknown."""
-    if df["month"].notna().sum() == 0:
-        return "Annual" if df["year"].notna().sum() > 0 else "Unknown"
-
-    valid_dates = df["date"].dropna().sort_values().drop_duplicates()
-    if len(valid_dates) < 2:
-        return "Monthly / Dated"
-
-    diffs = valid_dates.diff().dt.days.dropna()
-    median_gap = float(diffs.median()) if not diffs.empty else 30.0
-    if median_gap <= 2:
-        return "Daily"
-    if 20 <= median_gap <= 40:
-        return "Monthly"
-    if median_gap >= 300:
-        return "Annual"
-    return "Sub-annual / Irregular"
-
-
-def build_dataset_metadata(
-    df: pd.DataFrame,
-    filename: str,
-    data_format: str,
-    sheet_name: Optional[str] = None,
-    has_station_col: bool = True,
-) -> Dict[str, Any]:
-    """Summarize key structural properties of the active standardized dataset."""
-    valid_rain = df["rainfall_mm"].dropna()
-    valid_years = df["year"].dropna().astype(int)
-    valid_lon = df["longitude"].dropna()
-    valid_lat = df["latitude"].dropna()
-    has_coordinates = (
-        len(valid_lon) > 0
-        and len(valid_lat) > 0
-        and bool(((df["longitude"].between(-180, 180)) & (df["latitude"].between(-90, 90))).any())
-    )
-
-    station_count = int(df["station_name"].dropna().nunique()) if has_station_col else 0
-    year_list = sorted(valid_years.unique().tolist())
-
-    latest_obs = "Not available"
-    if df["date"].notna().any():
-        latest_obs = df["date"].dropna().max().strftime("%Y-%m-%d")
-    elif year_list:
-        latest_obs = str(max(year_list))
-
-    return {
-        "filename": filename,
-        "sheet_name": sheet_name,
-        "format": data_format,
-        "format_label": FORMAT_LABELS.get(data_format, data_format),
-        "temporal_resolution": infer_temporal_resolution(df),
-        "has_station_col": has_station_col,
+    parse_info: Dict[str, Any] = {
+        "source_format": format_type,
         "has_coordinates": has_coordinates,
-        "has_monthly_data": bool(df["month"].notna().any()),
-        "row_count": int(len(df)),
-        "valid_rainfall_count": int(len(valid_rain)),
-        "station_count": station_count,
-        "years": year_list,
-        "year_count": len(year_list),
-        "year_min": min(year_list) if year_list else None,
-        "year_max": max(year_list) if year_list else None,
-        "latest_observation": latest_obs,
+        "has_monthly_data": False,
+        "date_parse_failures": pd.DataFrame(),
+        "rainfall_parse_failures": pd.DataFrame(),
+        "coord_parse_failures": pd.DataFrame(),
     }
 
+    if format_type == FORMAT_LONG:
+        date_col = mapping.get("date")
+        rain_col = mapping.get("rainfall")
+        if not date_col or date_col not in df.columns:
+            raise ValueError("Date column must be selected for Long format.")
+        if not rain_col or rain_col not in df.columns:
+            raise ValueError("Rainfall column must be selected for Long format.")
 
-def get_public_columns_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Return a clean user-facing copy of the canonical DataFrame without internal columns."""
-    visible = [col for col in CANONICAL_COLUMNS if col in df.columns]
-    return df[visible].copy()
+        raw_dates = df[date_col]
+        parsed_dates = pd.to_datetime(raw_dates, errors="coerce")
 
+        # Identify rows where raw date was non-empty but failed to parse
+        bad_date_mask = raw_dates.notna() & (raw_dates.astype(str).str.strip() != "") & parsed_dates.isna()
+        if bad_date_mask.any():
+            parse_info["date_parse_failures"] = pd.DataFrame(
+                {
+                    "Row": df.index[bad_date_mask] + 1,
+                    "Station_Name": station_series[bad_date_mask],
+                    "Raw_Date": raw_dates[bad_date_mask].astype(str),
+                }
+            )
 
-def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
-    """Serialize a DataFrame to UTF-8 CSV bytes for Streamlit downloads."""
-    return df.to_csv(index=False).encode("utf-8-sig")
+        raw_rain = df[rain_col]
+        parsed_rain = pd.to_numeric(raw_rain, errors="coerce")
+        bad_rain_mask = raw_rain.notna() & (raw_rain.astype(str).str.strip() != "") & parsed_rain.isna()
+        if bad_rain_mask.any():
+            parse_info["rainfall_parse_failures"] = pd.DataFrame(
+                {
+                    "Row": df.index[bad_rain_mask] + 1,
+                    "Station_Name": station_series[bad_rain_mask],
+                    "Raw_Rainfall": raw_rain[bad_rain_mask].astype(str),
+                }
+            )
 
+        std_df = pd.DataFrame(
+            {
+                "Station_Name": station_series,
+                "Longitude": lon_series,
+                "Latitude": lat_series,
+                "Date": parsed_dates,
+                "Year": parsed_dates.dt.year.astype("Int64"),
+                "Month": parsed_dates.dt.month.astype("Int64"),
+                "Rainfall_mm": parsed_rain,
+            }
+        )
+        parse_info["has_monthly_data"] = bool(std_df["Month"].dropna().nunique() > 1 or std_df["Date"].notna().any())
 
-def dataframe_to_excel_bytes(
-    cleaned_df: pd.DataFrame,
-    summary_df: Optional[pd.DataFrame] = None,
-    quality_df: Optional[pd.DataFrame] = None,
-) -> bytes:
-    """Serialize processed rainfall data (and optional summary sheets) to .xlsx bytes."""
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        cleaned_df.to_excel(writer, index=False, sheet_name="Rainfall_Data")
-        if summary_df is not None and not summary_df.empty:
-            summary_df.to_excel(writer, index=False, sheet_name="Summary")
-        if quality_df is not None and not quality_df.empty:
-            quality_df.to_excel(writer, index=False, sheet_name="Quality_Report")
-    buffer.seek(0)
-    return buffer.getvalue()
+    elif format_type == FORMAT_ANNUAL:
+        year_col = mapping.get("year")
+        rain_col = mapping.get("rainfall")
+        if not year_col or year_col not in df.columns:
+            raise ValueError("Year column must be selected for Annual format.")
+        if not rain_col or rain_col not in df.columns:
+            raise ValueError("Rainfall column must be selected for Annual format.")
+
+        parsed_years = pd.to_numeric(df[year_col], errors="coerce").round().astype("Int64")
+        raw_rain = df[rain_col]
+        parsed_rain = pd.to_numeric(raw_rain, errors="coerce")
+
+        bad_rain_mask = raw_rain.notna() & (raw_rain.astype(str).str.strip() != "") & parsed_rain.isna()
+        if bad_rain_mask.any():
+            parse_info["rainfall_parse_failures"] = pd.DataFrame(
+                {
+                    "Row": df.index[bad_rain_mask] + 1,
+                    "Station_Name": station_series[bad_rain_mask],
+                    "Raw_Rainfall": raw_rain[bad_rain_mask].astype(str),
+                }
+            )
+
+        std_df = pd.DataFrame(
+            {
+                "Station_Name": station_series,
+                "Longitude": lon_series,
+                "Latitude": lat_series,
+                "Date": pd.NaT,
+                "Year": parsed_years,
+                "Month": pd.Series([pd.NA] * len(df), index=df.index, dtype="Int64"),
+                "Rainfall_mm": parsed_rain,
+            }
+        )
+        parse_info["has_monthly_data"] = False
+
+    elif format_type == FORMAT_WIDE:
+        year_columns: List[str] = mapping.get("year_columns") or []
+        valid_year_cols = [c for c in year_columns if c in df.columns]
+        if not valid_year_cols:
+            raise ValueError("At least one Year column must be selected for Wide format.")
+
+        wide_base = pd.DataFrame(
+            {
+                "Station_Name": station_series,
+                "Longitude": lon_series,
+                "Latitude": lat_series,
+            }
+        )
+        for ycol in valid_year_cols:
+            wide_base[ycol] = df[ycol]
+
+        melted = wide_base.melt(
+            id_vars=["Station_Name", "Longitude", "Latitude"],
+            value_vars=valid_year_cols,
+            var_name="Year_Raw",
+            value_name="Rainfall_Raw",
+        )
+        parsed_years = (
+            melted["Year_Raw"]
+            .apply(lambda v: _is_year_column(v) if _is_year_column(v) is not None else np.nan)
+            .astype("Int64")
+        )
+        parsed_rain = pd.to_numeric(melted["Rainfall_Raw"], errors="coerce")
+
+        bad_rain_mask = (
+            melted["Rainfall_Raw"].notna()
+            & (melted["Rainfall_Raw"].astype(str).str.strip() != "")
+            & parsed_rain.isna()
+        )
+        if bad_rain_mask.any():
+            parse_info["rainfall_parse_failures"] = pd.DataFrame(
+                {
+                    "Station_Name": melted.loc[bad_rain_mask, "Station_Name"],
+                    "Year": parsed_years[bad_rain_mask],
+                    "Raw_Rainfall": melted.loc[bad_rain_mask, "Rainfall_Raw"].astype(str),
+                }
+            )
+
+        std_df = pd.DataFrame(
+            {
+                "Station_Name": melted["Station_Name"],
+                "Longitude": melted["Longitude"],
+                "Latitude": melted["Latitude"],
+                "Date": pd.NaT,
+                "Year": parsed_years,
+                "Month": pd.Series([pd.NA] * len(melted), index=melted.index, dtype="Int64"),
+                "Rainfall_mm": parsed_rain,
+            }
+        )
+        parse_info["has_monthly_data"] = False
+
+    elif format_type == FORMAT_WIDE_MONTHS:
+        month_columns: List[str] = mapping.get("month_columns") or []
+        valid_month_cols = [c for c in month_columns if c in df.columns]
+        if not valid_month_cols:
+            raise ValueError("At least one Monthly column must be selected for Wide Monthly format.")
+
+        year_col = mapping.get("year")
+        default_year = mapping.get("default_year")
+        has_year_col = bool(year_col and year_col in df.columns)
+
+        wide_base = pd.DataFrame(
+            {
+                "Station_Name": station_series,
+                "Longitude": lon_series,
+                "Latitude": lat_series,
+            }
+        )
+        if has_year_col:
+            wide_base["_Row_Year"] = pd.to_numeric(df[year_col], errors="coerce").round().astype("Int64")
+        elif default_year is not None:
+            wide_base["_Row_Year"] = pd.Series([int(default_year)] * len(df), index=df.index, dtype="Int64")
+        else:
+            wide_base["_Row_Year"] = pd.Series([pd.NA] * len(df), index=df.index, dtype="Int64")
+
+        for mcol in valid_month_cols:
+            wide_base[mcol] = df[mcol]
+
+        melted = wide_base.melt(
+            id_vars=["Station_Name", "Longitude", "Latitude", "_Row_Year"],
+            value_vars=valid_month_cols,
+            var_name="Month_Raw",
+            value_name="Rainfall_Raw",
+        )
+
+        parsed_pairs = melted["Month_Raw"].apply(_parse_month_column)
+        parsed_months = parsed_pairs.apply(lambda p: p[0] if p else np.nan).astype("Int64")
+        header_years = parsed_pairs.apply(lambda p: p[1] if (p and p[1] is not None) else np.nan).astype("Int64")
+        parsed_years = header_years.fillna(melted["_Row_Year"]).astype("Int64")
+
+        parsed_dates = pd.to_datetime(
+            {
+                "year": parsed_years.astype("float"),
+                "month": parsed_months.astype("float"),
+                "day": 1,
+            },
+            errors="coerce",
+        )
+        parsed_rain = pd.to_numeric(melted["Rainfall_Raw"], errors="coerce")
+
+        bad_rain_mask = (
+            melted["Rainfall_Raw"].notna()
+            & (melted["Rainfall_Raw"].astype(str).str.strip() != "")
+            & parsed_rain.isna()
+        )
+        if bad_rain_mask.any():
+            parse_info["rainfall_parse_failures"] = pd.DataFrame(
+                {
+                    "Station_Name": melted.loc[bad_rain_mask, "Station_Name"],
+                    "Year": parsed_years[bad_rain_mask],
+                    "Month": parsed_months[bad_rain_mask],
+                    "Raw_Rainfall": melted.loc[bad_rain_mask, "Rainfall_Raw"].astype(str),
+                }
+            )
+
+        std_df = pd.DataFrame(
+            {
+                "Station_Name": melted["Station_Name"],
+                "Longitude": melted["Longitude"],
+                "Latitude": melted["Latitude"],
+                "Date": parsed_dates,
+                "Year": parsed_years,
+                "Month": parsed_months,
+                "Rainfall_mm": parsed_rain,
+            }
+        )
+        parse_info["has_monthly_data"] = True
+
+    else:
+        raise ValueError(f"Unsupported format type: {format_type}")
+
+    # Track coordinate parse failures (non-empty raw coord that turned into NaN)
+    if has_coordinates and format_type not in (FORMAT_WIDE, FORMAT_WIDE_MONTHS):
+        bad_lon = raw_lon.notna() & (raw_lon.astype(str).str.strip() != "") & lon_series.isna()
+        bad_lat = raw_lat.notna() & (raw_lat.astype(str).str.strip() != "") & lat_series.isna()
+        bad_coord = bad_lon | bad_lat
+        if bad_coord.any():
+            parse_info["coord_parse_failures"] = pd.DataFrame(
+                {
+                    "Row": df.index[bad_coord] + 1,
+                    "Station_Name": station_series[bad_coord],
+                    "Raw_Longitude": raw_lon[bad_coord].astype(str),
+                    "Raw_Latitude": raw_lat[bad_coord].astype(str),
+                }
+            )
+
+    std_df = std_df.reset_index(drop=True)
+    return std_df, parse_info

@@ -1,0 +1,30 @@
+# Python virtual environments & cache
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Environment variables & secrets (NEVER commit API keys or passwords)
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Private uploaded rainfall datasets & generated outputs
+data/uploads/
+outputs/
+*.xls
+*.tif
+*.tiff
+*.pdf
+
+# Allow permanent GIS datasets (including tanks.xlsx and coordinates.xlsx)
+*.xlsx
+*.csv
+!data/gis/**
+!data/gis/**/*
+
+# OS files
+.DS_Store
+Thumbs.db
